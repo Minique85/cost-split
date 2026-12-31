@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Family cost split</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef3f1;--card:#fff;--ink:#17302b;--line:#b9cbc5;--accent:#0f6b57;--warn:#b3261e}
+@media(prefers-color-scheme:dark){:root{--bg:#101a18;--card:#182522;--ink:#e3efeb;--line:#38504a;--accent:#6fd3b8;--warn:#ff9a92}}
+body{margin:0 auto;max-width:52rem;padding:1.5rem;background:var(--bg);color:var(--ink);font:16px/1.5 "Avenir Next",system-ui,sans-serif}
+section{background:var(--card);padding:1rem 1.25rem;margin:1rem 0;border-radius:6px}
+h2{font-size:1.15rem;margin:.2rem 0 .8rem}
+input,select,button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:4px;padding:.3rem .5rem}
+button{cursor:pointer;border-color:var(--accent)}
+input[type=number]{width:4.5rem}
+.row{display:flex;flex-wrap:wrap;gap:.6rem;align-items:end;padding:.6rem 0;border-bottom:1px solid var(--line)}
+label{display:flex;flex-direction:column;font-size:.85rem}
+.checks{width:100%;display:flex;flex-wrap:wrap;gap:.8rem;font-size:.9rem}
+.checks label{flex-direction:row;gap:.3rem}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:.3rem .5rem;border-bottom:1px solid var(--line)}
+th:first-child,td:first-child{text-align:left}
+#transfers p{font-size:1.3rem;margin:.4rem 0}
+#transfers b{color:var(--accent)}
+.warn{color:var(--warn)}
+</style>
+</head>
+<body>
+<h1>Family cost split</h1>
+
+<section>
+<h2>Families</h2>
+<label style="flex-direction:row;gap:.5rem;align-items:center">A child counts as
+<input id="weight" type="number" min="0" max="2" step="0.05"> of an adult</label>
+<div id="families"></div>
+<p><button id="addFamily">Add family</button></p>
+</section>
+
+<section>
+<h2>Expenses</h2>
+<div id="expenses"></div>
+<p><button id="addExpense">Add expense</button></p>
+</section>
+
+<section aria-live="polite">
+<h2>Who pays whom</h2>
+<div id="warnings" class="warn"></div>
+<div id="transfers"></div>
+<div class="scroll" id="summary"></div>
+<p><button id="copy">Copy result</button> <span id="status"></span></p>
+</section>
+
+<section>
+<h2>Backup</h2>
+<p><button id="save">Export data</button> <label>Import data <input id="load" type="file" accept=".json"></label></p>
+<p><button id="reset">Start a new event</button></p>
+</section>
+
+<script>
+const KEY='familyCostSplit';
+const uid=()=>Math.random().toString(36).slice(2,9);
+const fresh=()=>({weight:0.5,families:[{id:uid(),name:'Family A',adults:2,children:0},{id:uid(),name:'Family B',adults:2,children:0}],expenses:[]});
+const valid=d=>d&&Array.isArray(d.families)&&Array.isArray(d.expenses);
+let state=fresh(), report='', armed=false;
+try{const d=JSON.parse(localStorage.getItem(KEY));if(valid(d))state=d}catch(e){}
+
+const $=id=>document.getElementById(id);
+const el=(tag,props={},...kids)=>{const n=Object.assign(document.createElement(tag),props);n.append(...kids);return n};
+const money=c=>(c/100).toLocaleString('en-IE',{style:'currency',currency:'EUR'});
+const cents=s=>{const n=Number(String(s).replace(/\s/g,'').replace(',','.'));return Number.isFinite(n)&&n>0?Math.round(n*100):0};
+const num=v=>Math.max(0,Number(v)||0);
+
+function field(text,obj,key,props){
+  const input=el('input',{...props,value:obj[key]??0});
+  input.oninput=()=>{obj[key]=props.type==='number'?num(input.value):input.value;update()};
+  if(key==='name')input.onchange=render;
+  return el('label',{},text,input);
+}
+
+function render(){
+  $('weight').value=state.weight;
+  $('families').replaceChildren(...state.families.map(f=>{
+    const del=el('button',{textContent:'Remove',onclick:()=>{
+      if(state.expenses.some(e=>e.payer===f.id)){$('status').textContent=f.name+' has paid expenses. Change or remove those first.';alertLine(del,'Has paid expenses');return}
+      state.families=state.families.filter(x=>x!==f);render()}});
+    return el('div',{className:'row'},
+      field('Name',f,'name',{type:'text'}),
+      field('Adults',f,'adults',{type:'number',min:0,step:1}),
+      field('Children',f,'children',{type:'number',min:0,step:1}),
+      field('Adults not drinking',f,'noDrink',{type:'number',min:0,step:1}),del);
+  }));
+  $('expenses').replaceChildren(...state.expenses.map(e=>{
+    const payer=el('select',{},...state.families.map(f=>el('option',{value:f.id,textContent:f.name})));
+    payer.value=e.payer;
+    payer.onchange=()=>{e.payer=payer.value;update()};
+    const checks=el('div',{className:'checks'},'Shared by',...state.families.map(f=>{
+      const box=el('input',{type:'checkbox',checked:!e.excluded.includes(f.id)});
+      box.onchange=()=>{e.excluded=box.checked?e.excluded.filter(i=>i!==f.id):[...e.excluded,f.id];update()};
+      return el('label',{},box,f.name);
+    }));
+    const alc=el('input',{type:'checkbox',checked:!!e.alcohol});
+    alc.onchange=()=>{e.alcohol=alc.checked;update()};
+    checks.append(el('label',{},alc,'Alcohol (drinking adults only)'));
+    return el('div',{className:'row'},
+      field('What',e,'name',{type:'text'}),
+      field('Amount (€)',e,'amount',{type:'text',inputMode:'decimal',size:8}),
+      el('label',{},'Paid by',payer),
+      el('button',{textContent:'Remove',onclick:()=>{state.expenses=state.expenses.filter(x=>x!==e);render()}}),
+      checks);
+  }));
+  $('addExpense').disabled=!state.families.length;
+  update();
+}
+function alertLine(button,text){button.textContent=text;setTimeout(()=>button.textContent='Remove',2500)}
+
+// Split cents in proportion to weights; leftover cents go to the largest remainders.
+function split(total,weights){
+  const sum=weights.reduce((a,b)=>a+b,0);
+  const exact=weights.map(w=>total*w/sum), out=exact.map(Math.floor);
+  let left=total-out.reduce((a,b)=>a+b,0);
+  exact.map((x,i)=>[x-out[i],i]).sort((a,b)=>b[0]-a[0]).forEach(([,i])=>{if(left>0){out[i]++;left--}});
+  return out;
+}
+
+function update(){
+  try{localStorage.setItem(KEY,JSON.stringify(state))}catch(e){}
+  const rows=state.families.map(f=>({f,units:num(f.adults)+num(f.children)*num(state.weight),paid:0,share:0}));
+  const warnings=[];
+  for(const e of state.expenses){
+    const total=cents(e.amount), payer=rows.find(r=>r.f.id===e.payer);
+    const weightOf=r=>e.alcohol?Math.max(0,num(r.f.adults)-num(r.f.noDrink)):r.units;
+    const inc=rows.filter(r=>!e.excluded.includes(r.f.id)&&weightOf(r)>0);
+    if(!total){warnings.push(`“${e.name||'Unnamed expense'}” has no valid amount.`);continue}
+    if(!payer||!inc.length){warnings.push(`“${e.name||'Unnamed expense'}” is not counted: check who paid and who shares it.`);continue}
+    payer.paid+=total;
+    split(total,inc.map(weightOf)).forEach((c,i)=>inc[i].share+=c);
+  }
+  const owe=rows.map(r=>({name:r.f.name,v:r.paid-r.share}));
+  const transfers=[];
+  for(;;){
+    owe.sort((a,b)=>a.v-b.v);
+    const from=owe[0], to=owe[owe.length-1];
+    if(!from||from.v>=0||to.v<=0)break;
+    const c=Math.min(-from.v,to.v);
+    from.v+=c;to.v-=c;
+    transfers.push([from.name,to.name,c]);
+  }
+  $('warnings').replaceChildren(...warnings.map(w=>el('p',{textContent:w})));
+  $('transfers').replaceChildren(...(transfers.length
+    ?transfers.map(([a,b,c])=>el('p',{},a+' pays '+b+' ',el('b',{textContent:money(c)})))
+    :[el('p',{textContent:'Nothing to transfer yet.'})]));
+  const line=(tag,cells)=>el('tr',{},...cells.map(t=>el(tag,{textContent:t})));
+  $('summary').replaceChildren(el('table',{},line('th',['Family','Units','Paid','Fair share','Balance']),
+    ...rows.map(r=>line('td',[r.f.name,+r.units.toFixed(2),money(r.paid),money(r.share),money(r.paid-r.share)]))));
+  report=transfers.map(([a,b,c])=>`${a} pays ${b} ${money(c)}`).join('\n')||'Nothing to transfer.';
+  $('status').textContent='';
+}
+
+$('weight').oninput=e=>{state.weight=num(e.target.value);update()};
+$('addFamily').onclick=()=>{state.families.push({id:uid(),name:'Family '+(state.families.length+1),adults:2,children:0});render()};
+$('addExpense').onclick=()=>{state.expenses.push({id:uid(),name:'',amount:'',payer:state.families[0].id,excluded:[]});render()};
+$('copy').onclick=()=>navigator.clipboard.writeText(report).then(()=>$('status').textContent='Copied',()=>$('status').textContent='Copy failed. Select the text above instead.');
+$('save').onclick=()=>{
+  const a=el('a',{href:URL.createObjectURL(new Blob([JSON.stringify(state,null,2)],{type:'application/json'})),download:'event-costs.json'});
+  a.click();
+};
+$('load').onchange=async e=>{
+  try{const d=JSON.parse(await e.target.files[0].text());if(!valid(d))throw 0;state=d;render();$('status').textContent='Data imported'}
+  catch(x){$('status').textContent='That file is not an export from this app.'}
+  e.target.value='';
+};
+$('reset').onclick=e=>{
+  if(!armed){armed=true;e.target.textContent='Click again to erase everything';return}
+  armed=false;e.target.textContent='Start a new event';state=fresh();render();
+};
+render();
+</script>
+</body>
+</html>
